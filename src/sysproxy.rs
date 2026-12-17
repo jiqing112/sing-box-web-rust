@@ -9,4 +9,4 @@ mod imp;
 #[path = "sysproxy_unix.rs"]
 mod imp;
 
-pub use imp::{set_enabled, status};
+pub use imp::{recover_startup, set_enabled, status};

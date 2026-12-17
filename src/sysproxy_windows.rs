@@ -282,90 +282,354 @@ fn set_dword(hk: HKEY, name: &str, val: u32) -> Result<(), String> {
 
 // ------------------------------------------------------------ 开关逻辑
 
-/// 「开启前的原始值」，关闭时还原。独立状态文件，不挤占 settings.json。
-#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug)]
-struct SavedState {
+/// 注册表里当前生效的三项系统代理设置。
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
+struct RegState {
     enable: u32,
     server: String,
     #[serde(rename = "override")]
     override_list: String,
 }
 
+/// 系统代理备份：同时记录「开启前的原始值」与「本面板写入的值」。
+/// 只有当前注册表仍与本面板写入值一致时，才认为代理仍归本面板所有，
+/// 还原时才不会覆盖用户或其它客户端后来改过的设置（吸取 Clash-Lite 的做法）。
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug)]
+struct SavedState {
+    // 开启前的原始值（关闭时还原）
+    enable: u32,
+    server: String,
+    #[serde(rename = "override")]
+    override_list: String,
+    // 本面板写入的值（旧版状态文件缺省为空，按旧逻辑兼容）
+    #[serde(default)]
+    written_server: String,
+    #[serde(default)]
+    written_override: String,
+    #[serde(default)]
+    port: u16,
+}
+
 fn state_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("sysproxy-state.json")
 }
 
+fn read_saved(path: &Path) -> Option<SavedState> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<SavedState>(&b).ok())
+}
+
+/// 备份文件原子写入：先写临时文件再 rename，避免断电/崩溃留下半截 JSON。
+fn save_state(data_dir: &Path, saved: &SavedState) -> Result<(), String> {
+    let path = state_path(data_dir);
+    let tmp = data_dir.join("sysproxy-state.json.tmp");
+    let bytes = serde_json::to_vec(saved).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入系统代理状态文件失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写入系统代理状态文件失败: {e}")
+    })
+}
+
+fn before_state(saved: &SavedState) -> RegState {
+    RegState {
+        enable: saved.enable,
+        server: saved.server.clone(),
+        override_list: saved.override_list.clone(),
+    }
+}
+
+/// 本面板上次写入的值。旧版状态文件没有 written_* 字段：
+/// 仅按「代理指向 127.0.0.1:<fallback_port> 且开关为开」近似匹配，
+/// 且不比较绕过列表（旧版未记录写入后的绕过列表）。
+fn written_state(saved: &SavedState, fallback_port: u16) -> RegState {
+    if saved.written_server.is_empty() {
+        RegState {
+            enable: 1,
+            server: format!("127.0.0.1:{fallback_port}"),
+            override_list: String::new(),
+        }
+    } else {
+        RegState {
+            enable: 1,
+            server: saved.written_server.clone(),
+            override_list: saved.written_override.clone(),
+        }
+    }
+}
+
+/// 当前设置是否仍等于本面板写入的值。
+fn matches_ours(cur: &RegState, saved: &SavedState, fallback_port: u16) -> bool {
+    let w = written_state(saved, fallback_port);
+    cur.enable == 1
+        && cur.server == w.server
+        && (w.override_list.is_empty() || cur.override_list == w.override_list)
+}
+
+/// 追加绕过列表：保留用户原有项，仅补齐 localhost/127.0.0.1/<local>。
+fn build_override(cur: &str) -> String {
+    if cur.contains("<local>") {
+        cur.to_string()
+    } else if cur.trim().is_empty() {
+        "localhost;127.0.0.1;<local>".to_string()
+    } else {
+        format!("{cur};localhost;127.0.0.1;<local>")
+    }
+}
+
+fn read_state(key: HKEY) -> RegState {
+    RegState {
+        enable: query_dword(key, "ProxyEnable").unwrap_or(0),
+        server: query_sz(key, "ProxyServer").unwrap_or_default(),
+        override_list: query_sz(key, "ProxyOverride").unwrap_or_default(),
+    }
+}
+
+fn write_state(key: HKEY, st: &RegState) -> Result<(), String> {
+    set_dword(key, "ProxyEnable", st.enable)?;
+    set_sz(key, "ProxyServer", &st.server)?;
+    set_sz(key, "ProxyOverride", &st.override_list)?;
+    Ok(())
+}
+
 fn do_set(hk: HKEY, on: bool, mixed_port: u16, data_dir: &Path) -> Result<(), String> {
     let key = key_path(hk)?;
-    let r = if on {
-        // 先记录原值（关闭时还原）
-        let saved = SavedState {
-            enable: query_dword(key, "ProxyEnable").unwrap_or(0),
-            server: query_sz(key, "ProxyServer").unwrap_or_default(),
-            override_list: query_sz(key, "ProxyOverride").unwrap_or_default(),
-        };
-        let r = std::fs::write(
-            state_path(data_dir),
-            serde_json::to_vec(&saved).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("写入系统代理状态文件失败: {e}"));
-
-        if r.is_ok() {
-            let r1 = set_dword(key, "ProxyEnable", 1);
-            let r2 = set_sz(key, "ProxyServer", &format!("127.0.0.1:{mixed_port}"));
-            let mut r3 = Ok(());
-            let cur = query_sz(key, "ProxyOverride").unwrap_or_default();
-            if !cur.contains("<local>") {
-                let append = if cur.trim().is_empty() {
-                    "localhost;127.0.0.1;<local>".to_string()
-                } else {
-                    format!("{cur};localhost;127.0.0.1;<local>")
-                };
-                r3 = set_sz(key, "ProxyOverride", &append);
-            }
-            // 注册表写失败（策略保护等）必须报出来，不能假装成功
-            for res in [r1, r2, r3] {
-                if let Err(e) = res {
-                    return Err(e);
-                }
-            }
-        }
-        r
-    } else {
-        // 还原开启前原值；无状态文件（非本面板开启）则仅关掉开关
-        let path = state_path(data_dir);
-        match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<SavedState>(&b).ok()) {
-            Some(saved) => {
-                // 用户在面板代理期间手动改过 ProxyServer 时不回写快照，
-                // 只还原开关本身，避免覆盖用户的手工配置
-                let cur_server = query_sz(key, "ProxyServer").unwrap_or_default();
-                let panel_server = format!("127.0.0.1:{mixed_port}");
-                let mut errs: Vec<String> = Vec::new();
-                if let Err(e) = set_dword(key, "ProxyEnable", saved.enable) {
-                    errs.push(e);
-                }
-                if cur_server == panel_server || cur_server.is_empty() {
-                    if let Err(e) = set_sz(key, "ProxyServer", &saved.server) {
-                        errs.push(e);
-                    }
-                    if let Err(e) = set_sz(key, "ProxyOverride", &saved.override_list) {
-                        errs.push(e);
-                    }
-                }
-                let _ = std::fs::remove_file(&path);
-                if errs.is_empty() {
-                    Ok(())
-                } else {
-                    Err(errs.join("；"))
-                }
-            }
-            None => set_dword(key, "ProxyEnable", 0),
-        }
-    };
+    let r = apply_set(key, on, mixed_port, data_dir);
     unsafe {
         RegCloseKey(key);
     }
     r
+}
+
+fn apply_set(key: HKEY, on: bool, mixed_port: u16, data_dir: &Path) -> Result<(), String> {
+    let path = state_path(data_dir);
+    let cur = read_state(key);
+    if on {
+        let ours_server = format!("127.0.0.1:{mixed_port}");
+        if let Some(mut old) = read_saved(&path) {
+            if !matches_ours(&cur, &old, mixed_port) {
+                // 上次备份还没处理完（异常退出遗留，或设置被外部改过）：
+                // 绝不覆盖原始备份，等启动恢复/手动关闭先处理掉。
+                return Err(
+                    "检测到未处理完的系统代理备份，已暂停接管；请先关闭系统代理或重启面板恢复原设置"
+                        .into(),
+                );
+            }
+            if old.written_server == ours_server && cur.server == ours_server {
+                // 已经由本面板指向同一端口：幂等成功，不覆盖原始备份
+                return Ok(());
+            }
+            // 混合端口变了：保留原始备份，只把写入目标更新为新端口
+            let new_override = build_override(&cur.override_list);
+            old.written_server = ours_server.clone();
+            old.written_override = new_override.clone();
+            old.port = mixed_port;
+            let target = RegState {
+                enable: 1,
+                server: ours_server,
+                override_list: new_override,
+            };
+            if let Err(e) = save_state(data_dir, &old) {
+                return Err(e);
+            }
+            if let Err(e) = write_state(key, &target) {
+                let _ = write_state(key, &before_state(&old));
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+            if !matches_ours(&read_state(key), &old, mixed_port) {
+                let _ = write_state(key, &before_state(&old));
+                let _ = std::fs::remove_file(&path);
+                return Err("系统代理设置未生效".into());
+            }
+            return Ok(());
+        }
+
+        // 当前已指向本面板目标端口，但不是本面板开启的（如遗留设置）：不抢，也不覆盖
+        if cur.enable == 1 && cur.server == ours_server {
+            return Err("该代理地址已被系统代理设置占用，请先检查系统代理".into());
+        }
+        let new_override = build_override(&cur.override_list);
+        let saved = SavedState {
+            enable: cur.enable,
+            server: cur.server.clone(),
+            override_list: cur.override_list.clone(),
+            written_server: ours_server.clone(),
+            written_override: new_override.clone(),
+            port: mixed_port,
+        };
+        // 先落盘备份再改注册表：中途崩溃时下次启动还能恢复
+        save_state(data_dir, &saved)?;
+        let target = RegState {
+            enable: 1,
+            server: ours_server,
+            override_list: new_override,
+        };
+        let write_res = write_state(key, &target).and_then(|_| {
+            if matches_ours(&read_state(key), &saved, mixed_port) {
+                Ok(())
+            } else {
+                Err("系统代理设置未生效".to_string())
+            }
+        });
+        if let Err(e) = write_res {
+            let _ = write_state(key, &before_state(&saved));
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(())
+    } else {
+        // 还原开启前原值；无状态文件（非本面板开启）则仅关掉开关
+        match read_saved(&path) {
+            Some(saved) => {
+                let before = before_state(&saved);
+                if matches_ours(&cur, &saved, mixed_port) {
+                    write_state(key, &before)?;
+                    if read_state(key) != before {
+                        return Err("系统代理恢复失败，请重试或检查 Windows 代理设置".into());
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    Ok(())
+                } else if cur == before {
+                    // 已经回到开启前状态（例如用户手动改回）：只清理备份
+                    let _ = std::fs::remove_file(&path);
+                    Ok(())
+                } else {
+                    // 代理已被其他程序修改：保留外部设置，只作废旧备份
+                    let _ = std::fs::remove_file(&path);
+                    Err("系统代理已被其他程序修改，已保留外部设置".into())
+                }
+            }
+            None => set_dword(key, "ProxyEnable", 0),
+        }
+    }
+}
+
+// ------------------------------------------------------------ 崩溃恢复
+
+enum PortState {
+    /// 端口可绑定：没有服务在监听
+    Free,
+    /// 端口被占用且能连上：有其它服务在应答
+    OtherLive,
+    /// 无法确认（权限/异常）
+    Unknown,
+}
+
+fn port_state(port: u16) -> PortState {
+    if port == 0 {
+        return PortState::Unknown;
+    }
+    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => {
+            drop(l);
+            PortState::Free
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            match std::net::TcpStream::connect_timeout(
+                &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+                std::time::Duration::from_millis(150),
+            ) {
+                Ok(_) => PortState::OtherLive,
+                Err(_) => PortState::Unknown,
+            }
+        }
+        Err(_) => PortState::Unknown,
+    }
+}
+
+/// 启动时检查上次异常退出（强杀/断电）遗留的系统代理备份：
+/// 若当前代理仍是本面板写入的值，且原端口没有其它服务在应答，则还原原始设置；
+/// 若设置已被外部修改，则保留外部设置并清理过期备份。
+/// 必须在孤儿内核清扫之后、自动启动核心之前调用。
+pub fn recover_startup(data_dir: &Path) {
+    let path = state_path(data_dir);
+    let Ok(data) = std::fs::read(&path) else { return };
+    let Ok(saved) = serde_json::from_slice::<SavedState>(&data) else {
+        eprintln!("系统代理恢复: 备份文件损坏，已保留待人工检查");
+        return;
+    };
+    let Ok((hk, _who)) = open_hive() else {
+        eprintln!("系统代理恢复: 无法打开目标用户注册表，已保留备份");
+        return;
+    };
+    let res = match key_path(hk) {
+        Ok(key) => {
+            let r = recover_inner(key, &saved, &path);
+            unsafe {
+                RegCloseKey(key);
+            }
+            r
+        }
+        Err(e) => Err(e),
+    };
+    unsafe {
+        RegCloseKey(hk);
+    }
+    match res {
+        Ok(msg) if !msg.is_empty() => eprintln!("系统代理恢复: {msg}"),
+        Ok(_) => {}
+        Err(e) => eprintln!("系统代理恢复: {e}"),
+    }
+}
+
+fn recover_inner(key: HKEY, saved: &SavedState, path: &Path) -> Result<String, String> {
+    let cur = read_state(key);
+    let legacy = saved.written_server.is_empty();
+    let port = if !legacy {
+        if saved.port != 0 {
+            saved.port
+        } else {
+            saved
+                .written_server
+                .strip_prefix("127.0.0.1:")
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(0)
+        }
+    } else {
+        cur.server
+            .strip_prefix("127.0.0.1:")
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(0)
+    };
+    let ours = if legacy {
+        // 旧版备份未记录写入值：当前开启且指向本机回环端口即视为本面板写入
+        cur.enable == 1 && port != 0
+    } else {
+        matches_ours(&cur, saved, port)
+    };
+    if ours {
+        match port_state(port) {
+            PortState::Free => {
+                let before = before_state(saved);
+                write_state(key, &before)?;
+                if read_state(key) != before {
+                    return Err("系统代理恢复失败，请重试或检查 Windows 代理设置".into());
+                }
+                let _ = std::fs::remove_file(path);
+                Ok("已还原上次异常退出遗留的系统代理设置".to_string())
+            }
+            PortState::OtherLive => {
+                let _ = std::fs::remove_file(path);
+                Ok(format!("端口 {port} 已有其它服务在监听，已保留当前代理设置"))
+            }
+            PortState::Unknown => {
+                Err("无法确认原代理端口状态，已保留备份待下次启动再试".into())
+            }
+        }
+    } else if cur == before_state(saved) {
+        let _ = std::fs::remove_file(path);
+        Ok(String::new())
+    } else {
+        let _ = std::fs::remove_file(path);
+        Ok("系统代理已被其它程序修改，已保留外部设置".to_string())
+    }
 }
 
 /// 广播刷新：WinInet 层即时感知，浏览器免重启生效。
@@ -373,5 +637,100 @@ fn broadcast() {
     unsafe {
         InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null(), 0);
         InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(before: RegState, written: RegState, port: u16) -> SavedState {
+        SavedState {
+            enable: before.enable,
+            server: before.server,
+            override_list: before.override_list,
+            written_server: written.server,
+            written_override: written.override_list,
+            port,
+        }
+    }
+
+    #[test]
+    fn matches_only_exact_written_state() {
+        let before = RegState {
+            enable: 0,
+            server: String::new(),
+            override_list: String::new(),
+        };
+        let written = RegState {
+            enable: 1,
+            server: "127.0.0.1:7890".into(),
+            override_list: "localhost;127.0.0.1;<local>".into(),
+        };
+        let s = saved(before, written.clone(), 7890);
+        assert!(matches_ours(&written, &s, 7890));
+        // 用户改了代理服务器
+        let mut changed = written.clone();
+        changed.server = "127.0.0.1:8080".into();
+        assert!(!matches_ours(&changed, &s, 7890));
+        // 用户改了绕过列表
+        let mut changed = written.clone();
+        changed.override_list = "localhost".into();
+        assert!(!matches_ours(&changed, &s, 7890));
+        // 开关被关掉
+        let mut changed = written.clone();
+        changed.enable = 0;
+        assert!(!matches_ours(&changed, &s, 7890));
+    }
+
+    #[test]
+    fn legacy_backup_matches_by_fallback_port() {
+        let before = RegState {
+            enable: 1,
+            server: "10.0.0.1:3128".into(),
+            override_list: "corp".into(),
+        };
+        let mut s = saved(before, RegState::default(), 0);
+        s.written_server.clear();
+        s.written_override.clear();
+        let cur = RegState {
+            enable: 1,
+            server: "127.0.0.1:7890".into(),
+            override_list: "anything".into(),
+        };
+        assert!(matches_ours(&cur, &s, 7890));
+        assert!(!matches_ours(&cur, &s, 7891));
+    }
+
+    #[test]
+    fn build_override_appends_once_and_preserves_user_entries() {
+        assert_eq!(build_override(""), "localhost;127.0.0.1;<local>");
+        assert_eq!(
+            build_override("corp.local;10.*"),
+            "corp.local;10.*;localhost;127.0.0.1;<local>"
+        );
+        let already = "localhost;127.*;[::1];<local>";
+        assert_eq!(build_override(already), already);
+    }
+
+    #[test]
+    fn saved_state_serde_roundtrip_and_legacy_compat() {
+        let s = SavedState {
+            enable: 1,
+            server: "10.0.0.1:3128".into(),
+            override_list: "corp".into(),
+            written_server: "127.0.0.1:7890".into(),
+            written_override: "localhost;127.0.0.1;<local>".into(),
+            port: 7890,
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        let back: SavedState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.written_server, "127.0.0.1:7890");
+        assert_eq!(back.port, 7890);
+        // 旧版状态文件没有 written_* / port 字段也能读
+        let legacy: SavedState =
+            serde_json::from_str(r#"{"enable":0,"server":"","override":""}"#).unwrap();
+        assert!(legacy.written_server.is_empty());
+        assert_eq!(legacy.port, 0);
     }
 }

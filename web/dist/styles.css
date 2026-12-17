@@ -1465,6 +1465,22 @@ a { color: inherit; text-decoration: none; }
 #nodeTable th.sortable.sort-on::after { color: var(--lime); content: "\2193"; }
 #nodeTable th.sortable.sort-on.sort-asc::after { content: "\2191"; }
 
+/* 连接表排序表头（与节点表同一套交互） */
+#connTable th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+#connTable th.sortable::after {
+  content: "\21C5";
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 10px;
+  color: var(--text-4);
+  transition: color 0.15s var(--ease);
+}
+#connTable th.sortable:hover { color: var(--text-2); }
+#connTable th.sortable.sort-on { color: var(--lime); }
+#connTable th.sortable.sort-on::after { color: var(--lime); content: "\2193"; }
+#connTable th.sortable.sort-on.sort-asc::after { content: "\2191"; }
+.log-filter { flex: none; }
+
 .lat.spd { min-width: 72px; display: inline-block; }
 
 /* ============================================================ 高对比分段选项（监听范围 / 向导） */
@@ -1579,3 +1595,28 @@ a { color: inherit; text-decoration: none; }
   from { opacity: 0.15; transform: scale(0.6); }
   to   { opacity: 1;    transform: scale(1.15); box-shadow: 0 0 0 3px var(--lime-soft); }
 }
+
+/* ============================================================ 网络诊断页（网站连通性） */
+
+.diag-head { padding: 14px 16px; }
+.diag-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.diag-card { padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.diag-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.diag-name { font-size: 13.5px; font-weight: 600; }
+.diag-host { font-family: var(--mono); font-size: 11px; color: var(--text-4); margin-top: 3px; }
+.diag-result { font-family: var(--mono); font-size: 12.5px; color: var(--text-2); min-height: 18px; }
+.diag-result.fail { color: var(--red); }
+.diag-result.idle { color: var(--text-4); }
+.diag-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+@media (max-width: 980px) {
+  .diag-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .diag-grid { grid-template-columns: 1fr; }
+}
+
+/* ============================================================ 面板自更新进度 */
+
+.upd-prog { display: flex; flex-direction: column; gap: 6px; }
+.upd-prog-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-3); }
+.upd-bar { width: 100%; height: 4px; }

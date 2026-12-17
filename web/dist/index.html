@@ -85,6 +85,7 @@
       <div class="nav-label">网络</div>
       <button class="nav-item" data-page="tproxy"><svg width="15" height="15"><use href="#i-shield"/></svg><span id="navTpLabel">透明代理</span></button>
       <button class="nav-item" data-page="lanproxy"><svg width="15" height="15"><use href="#i-lan"/></svg><span>局域网代理</span></button>
+      <button class="nav-item" data-page="diag"><svg width="15" height="15"><use href="#i-globe"/></svg><span>网络诊断</span></button>
       <button class="nav-item" data-page="conns"><svg width="15" height="15"><use href="#i-list"/></svg><span>连接</span><i class="live-dot" id="connDot" style="display:none"></i></button>
     </div>
 
@@ -365,7 +366,12 @@
           <div class="card">
             <div class="card-hd">
               <h3>运行日志</h3>
-              <div class="right"><span class="badge lime" id="logLive"><i class="dot live"></i> streaming</span>
+              <div class="right"><div class="seg log-filter" id="logFilter">
+                  <button class="on" data-lv="all">全部</button>
+                  <button data-lv="info">INFO</button>
+                  <button data-lv="warn">WARN</button>
+                  <button data-lv="error">ERROR</button>
+                </div><span class="badge lime" id="logLive"><i class="dot live"></i> streaming</span>
                 <button class="btn ghost xs" id="copyLogBtn" title="复制日志" aria-label="复制日志"><svg width="11" height="11"><use href="#i-copy"/></svg></button></div>
             </div>
             <div class="logbox tall log-flush" id="fullLog"></div>
@@ -578,6 +584,31 @@
       </section>
 
       <!-- ======================================================== CONNECTIONS -->
+      <!-- ======================================================== DIAG -->
+      <section class="page" id="page-diag">
+        <div class="wrap">
+          <div class="page-head">
+            <h1>网络诊断</h1>
+            <div class="page-actions">
+              <button class="btn primary" id="diagAllBtn"><svg width="13" height="13"><use href="#i-zap"/></svg>测试全部</button>
+            </div>
+          </div>
+
+          <div class="card mb-12">
+            <div class="card-bd diag-head">
+              <div class="row" style="gap:8px;flex-wrap:wrap">
+                <span class="badge mono" id="diagPort">代理端口 —</span>
+                <span class="badge" id="diagCore">核心状态 —</span>
+                <span class="hint">通过本机 mixed 入站对常用站点发送 HTTPS HEAD 请求，显示 HTTP 状态码与总耗时；延迟 &lt;100ms 绿 · 100–299ms 蓝 · 300–500ms 黄 · 更慢或失败红。</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="diag-grid" id="diagGrid"></div>
+        </div>
+      </section>
+
+      <!-- ======================================================== CONNS -->
       <section class="page" id="page-conns">
         <div class="wrap">
           <div class="page-head">
@@ -589,7 +620,7 @@
           </div>
           <div class="card">
             <div class="toolbar">
-              <input class="input search" placeholder="按主机或规则过滤…" id="connSearch" />
+              <input class="input search" placeholder="按主机、目标、出站或规则过滤…" id="connSearch" />
               <div class="spacer"></div>
               <span class="chip mono" id="connUp">↑ 0 B/s</span>
               <span class="chip mono" id="connDown">↓ 0 B/s</span>
@@ -597,7 +628,7 @@
             </div>
             <div class="scroll-area">
               <table class="table" id="connTable">
-                <thead><tr><th>主机</th><th>目标</th><th>出站 / 规则</th><th>网络</th><th class="t-right">上行</th><th class="t-right">下行</th><th>时长</th></tr></thead>
+                <thead><tr><th>主机</th><th>目标</th><th>出站 / 规则</th><th>网络</th><th class="t-right sortable" data-conn-sort="up" title="点击排序">上行</th><th class="t-right sortable" data-conn-sort="down" title="点击排序">下行</th><th class="sortable" data-conn-sort="dur" title="点击排序">时长</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -666,6 +697,13 @@
                     <span class="badge" id="updBadge">—</span>
                     <button class="btn ghost sm" id="updateBtn">检查更新</button>
                   </div>
+                </div>
+                <div class="upd-prog" id="updProg" style="display:none">
+                  <div class="upd-prog-top">
+                    <span id="updProgText">准备中…</span>
+                    <button class="btn ghost xs" id="updCancelBtn">取消</button>
+                  </div>
+                  <div class="mini-bar upd-bar"><i id="updProgBar" style="width:0%"></i></div>
                 </div>
               </div>
             </div>

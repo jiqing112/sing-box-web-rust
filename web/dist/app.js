@@ -26,10 +26,15 @@ const state = {
   speedRunning: false,
   // 节点表排序：默认速度优先（快的在前），无数据/失败垫底
   nodeSort: { key: 'speed', dir: 'desc' },
+  // 连接表排序（空 key = 保持内核原始顺序）
+  connSort: { key: '', dir: '' },
+  // 运行日志级别筛选（all/info/warn/error）
+  logFilter: 'all',
   delaysSig: '',
   // 运行时按需填充的接口数据（初始声明便于阅读与调试）
   tproxy: null, tun: null, lanproxy: null, routing: null, sysproxy: null,
-  autostart: null, geo: null
+  autostart: null, geo: null,
+  diag: { results: {}, busy: {} }
 };
 
 let pollTimers = [];
@@ -1473,7 +1478,7 @@ async function rollbackTo(version) {
 
 /* ------------------------------------------------------------ render: logs */
 
-function logLine(l, fresh) {
+function parseLogLine(l) {
   const t = new Date(l.at);
   const ts = isNaN(t) ? '--:--:--' : t.toTimeString().slice(0, 8);
   // sing-box 的行前缀是 "+0800 2026-10-20 02:13:46 INFO[0000] "
@@ -1488,6 +1493,11 @@ function logLine(l, fresh) {
   } else if (/\b(ERROR|FATAL)\b/i.test(raw)) lv = 'error';
   else if (/\bWARN\b/i.test(raw)) lv = 'warn';
   else if (/\bDEBUG\b/i.test(raw)) lv = 'debug';
+  return { ts, lv, raw };
+}
+
+function logLine(l, fresh) {
+  const { ts, lv, raw } = parseLogLine(l);
   return `<div class="logline ${fresh ? 'fresh' : ''}">
     <span class="ts">${ts}</span><span class="lv ${lv}">${lv.toUpperCase()}</span>
     <span class="msg">${esc(raw)}</span></div>`;
@@ -1496,13 +1506,25 @@ function logLine(l, fresh) {
 function renderLogs() {
   const full = $('#fullLog');
   const nearBottom = full.scrollHeight - full.scrollTop - full.clientHeight < 60;
-  full.innerHTML = state.logs.length
-    ? state.logs.map((l) => logLine(l, false)).join('')
-    : '<div class="dim">暂无日志</div>';
+  const lvFilter = state.logFilter || 'all';
+  const lines = lvFilter === 'all'
+    ? state.logs
+    : state.logs.filter((l) => parseLogLine(l).lv === lvFilter);
+  full.innerHTML = lines.length
+    ? lines.map((l) => logLine(l, false)).join('')
+    : `<div class="dim">${state.logs.length ? '当前级别暂无日志' : '暂无日志'}</div>`;
   if (nearBottom) full.scrollTop = full.scrollHeight;
   $('#dashLog').innerHTML = state.logs.slice(-7).map((l) => logLine(l, false)).join('')
     || '<div class="dim">暂无日志</div>';
 }
+
+$$('#logFilter button').forEach((btn) => {
+  btn.onclick = () => {
+    state.logFilter = btn.dataset.lv || 'all';
+    $$('#logFilter button').forEach((b) => b.classList.toggle('on', b === btn));
+    renderLogs();
+  };
+});
 
 /* ------------------------------------------------------------ render: connections */
 
@@ -1545,14 +1567,33 @@ function buildConnRow(c) {
 
 function renderConns() {
   const q = ($('#connSearch')?.value || '').toLowerCase();
-  const rows = state.conns.filter((c) => {
+  let rows = state.conns.filter((c) => {
     if (!q) return true;
     const m = c.metadata || {};
     // 查询词是小写的，字段也得转小写，否则 "Google" 之类永远搜不到
     return (m.host || '').toLowerCase().includes(q)
       || (c.rule || '').toLowerCase().includes(q)
-      || (m.destinationIP || '').toLowerCase().includes(q);
-  }).slice(0, 200);
+      || (m.destinationIP || '').toLowerCase().includes(q)
+      || (c.chains || []).join(' ').toLowerCase().includes(q)
+      || (m.process || '').toLowerCase().includes(q);
+  });
+  const cs = state.connSort || { key: '', dir: '' };
+  if (cs.key) {
+    const now = Date.now();
+    const val = (c) => cs.key === 'up' ? (c.upload || 0)
+      : cs.key === 'down' ? (c.download || 0)
+      : cs.key === 'dur' ? (c.start ? now - new Date(c.start).getTime() : 0) : 0;
+    rows = rows.slice().sort((a, b) => {
+      const d = val(a) - val(b);
+      return cs.dir === 'asc' ? d : -d;
+    });
+  }
+  rows = rows.slice(0, 200);
+  $$('#connTable th[data-conn-sort]').forEach((th) => {
+    const on = th.dataset.connSort === cs.key;
+    th.classList.toggle('sort-on', on);
+    th.classList.toggle('sort-asc', on && cs.dir === 'asc');
+  });
 
   const tbody = $('#connTable tbody');
   if (!rows.length) {
@@ -1597,6 +1638,107 @@ function renderConns() {
   $('#connCount').textContent = `${rows.length} / 200`;
   $('#statConns').textContent = state.conns.length;
 }
+
+/* ------------------------------------------------------------ render: diagnostics（网络诊断） */
+
+const DIAG_SITES = [
+  ['Apple', 'www.apple.com'], ['Microsoft', 'www.microsoft.com'], ['Google', 'www.google.com'],
+  ['GitHub', 'github.com'], ['YouTube', 'www.youtube.com'], ['Wikipedia', 'www.wikipedia.org']
+];
+
+function diagCard([name, host]) {
+  return `<div class="card diag-card" data-diag-card="${name}">
+    <div class="diag-card-top">
+      <div><div class="diag-name">${esc(name)}</div><div class="diag-host">${esc(host)}</div></div>
+      <span class="badge mono" data-diag-badge>未测试</span>
+    </div>
+    <div class="diag-result idle" data-diag-result>尚未测试</div>
+    <div class="diag-foot">
+      <span class="hint">HTTPS HEAD</span>
+      <button class="btn ghost sm" data-diag-site="${name}"><svg width="11" height="11"><use href="#i-zap"/></svg>测试</button>
+    </div>
+  </div>`;
+}
+
+function renderDiag() {
+  const grid = $('#diagGrid');
+  if (!grid) return;
+  if (!grid.children.length) grid.innerHTML = DIAG_SITES.map(diagCard).join('');
+  const results = state.diag.results || {};
+  const busy = state.diag.busy || {};
+  for (const [name] of DIAG_SITES) {
+    const card = grid.querySelector(`[data-diag-card="${name}"]`);
+    if (!card) continue;
+    const badge = card.querySelector('[data-diag-badge]');
+    const result = card.querySelector('[data-diag-result]');
+    const btn = card.querySelector('[data-diag-site]');
+    const r = results[name];
+    const isBusy = !!busy[name];
+    btn.disabled = isBusy;
+    if (isBusy) {
+      badge.className = 'badge mono teal';
+      badge.textContent = '测试中…';
+      result.className = 'diag-result';
+      result.textContent = '请求中…';
+    } else if (r) {
+      if (r.ok) {
+        badge.className = `badge mono ${r.tier || 'lime'}`;
+        badge.textContent = `HTTP ${r.status}`;
+        result.className = 'diag-result';
+        result.textContent = `${r.ms} ms`;
+      } else {
+        badge.className = 'badge mono red';
+        badge.textContent = r.error || '失败';
+        result.className = 'diag-result fail';
+        result.textContent = '无法完成 HTTPS HEAD 请求';
+      }
+    } else {
+      badge.className = 'badge mono';
+      badge.textContent = '未测试';
+      result.className = 'diag-result idle';
+      result.textContent = '尚未测试';
+    }
+  }
+  const allBtn = $('#diagAllBtn');
+  if (allBtn) allBtn.disabled = Object.values(busy).some(Boolean);
+}
+
+function applyDiagMeta(d) {
+  if (!d) return;
+  if (d.port) $('#diagPort').textContent = `代理端口 127.0.0.1:${d.port}`;
+  const core = $('#diagCore');
+  if (core) {
+    core.textContent = d.running ? '核心运行中' : '核心未运行';
+    core.className = `badge ${d.running ? 'lime' : 'amber'}`;
+  }
+}
+
+async function testDiag(names) {
+  const list = names && names.length ? names : DIAG_SITES.map(([n]) => n);
+  for (const n of list) state.diag.busy[n] = true;
+  renderDiag();
+  try {
+    const single = !!(names && names.length === 1);
+    const body = single ? { site: names[0] } : {};
+    const d = await api('/api/v1/diagnostics/sites', { method: 'POST', body: JSON.stringify(body) });
+    applyDiagMeta(d);
+    for (const r of (d.results || [])) {
+      state.diag.results[r.name] = r;
+      state.diag.busy[r.name] = false;
+    }
+    if (!single) toast('ok', '诊断完成', `${(d.results || []).length} 个站点已测试`);
+  } catch (e) {
+    for (const n of list) state.diag.busy[n] = false;
+    toast('err', '诊断失败', e.message);
+  }
+  renderDiag();
+}
+
+$('#diagGrid').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-diag-site]');
+  if (btn) testDiag([btn.dataset.diagSite]);
+});
+$('#diagAllBtn').onclick = () => testDiag();
 
 /* ------------------------------------------------------------ traffic chart */
 
@@ -1893,6 +2035,15 @@ $('#rollbackBtn').onclick = () => {
 };
 $('#nodeSearch').oninput = (e) => { nodeFilter.q = e.target.value; renderNodes(); };
 $('#connSearch').oninput = () => renderConns();
+$$('#connTable th[data-conn-sort]').forEach((th) => {
+  th.onclick = () => {
+    const key = th.dataset.connSort;
+    if (state.connSort.key !== key) state.connSort = { key, dir: 'desc' };
+    else if (state.connSort.dir === 'desc') state.connSort = { key, dir: 'asc' };
+    else state.connSort = { key: '', dir: '' };
+    renderConns();
+  };
+});
 $('#pauseBtn').onclick = (e) => {
   state.paused = !state.paused;
   e.target.textContent = state.paused ? '继续' : '暂停';
@@ -2653,6 +2804,68 @@ $('#asPanelSwitch').onclick = async () => {
 };
 
 // —— 面板自更新（关于卡）——
+let updProgTimer = null;
+
+function stopUpdateProgress() {
+  if (updProgTimer) { clearInterval(updProgTimer); updProgTimer = null; }
+}
+
+function renderUpdateProgress(p) {
+  const box = $('#updProg');
+  const text = $('#updProgText');
+  const bar = $('#updProgBar');
+  const cancel = $('#updCancelBtn');
+  if (!box || !text || !bar) return;
+  if (!p || (!p.active && p.phase !== 'failed' && p.phase !== 'restarting')) {
+    box.style.display = 'none';
+    return;
+  }
+  box.style.display = '';
+  const pct = p.total > 0 ? Math.min(100, Math.round((p.received / p.total) * 100)) : 0;
+  let label = '';
+  if (p.phase === 'checking') label = '检查版本信息…';
+  else if (p.phase === 'downloading') {
+    label = p.total > 0
+      ? `下载中 ${fmtBytes(p.received || 0)} / ${fmtBytes(p.total)} · ${pct}%`
+      : `下载中 ${fmtBytes(p.received || 0)}`;
+  } else if (p.phase === 'verifying') label = '校验并解包…';
+  else if (p.phase === 'restarting') label = '替换完成，正在重启面板…';
+  else if (p.phase === 'failed') label = p.error || '更新失败';
+  else label = '处理中…';
+  text.textContent = label;
+  bar.style.width = p.phase === 'restarting' ? '100%'
+    : (p.total > 0 ? `${pct}%` : (p.received > 0 ? '35%' : '6%'));
+  if (cancel) cancel.style.display = (p.phase === 'downloading' || p.phase === 'checking') ? '' : 'none';
+}
+
+async function pollUpdateProgress() {
+  try {
+    const p = await api('/api/v1/update/progress');
+    renderUpdateProgress(p);
+    if (p && !p.active && p.phase !== 'restarting') stopUpdateProgress();
+  } catch (e) { /* transient */ }
+}
+
+function startUpdateProgress() {
+  stopUpdateProgress();
+  renderUpdateProgress({ active: true, phase: 'checking' });
+  updProgTimer = setInterval(pollUpdateProgress, 500);
+}
+
+$('#updCancelBtn').onclick = async () => {
+  const btn = $('#updCancelBtn');
+  btn.disabled = true;
+  try {
+    await api('/api/v1/update/cancel', { method: 'POST', body: '{}' });
+    const t = $('#updProgText');
+    if (t) t.textContent = '正在取消…';
+  } catch (e) {
+    toast('err', '取消失败', e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 async function loadUpdateStatus() {
   const badge = $('#updBadge');
   const btn = $('#updateBtn');
@@ -2700,8 +2913,11 @@ $('#updateBtn').onclick = async () => {
     btn.disabled = true;
     badge.textContent = '更新中…';
     badge.className = 'badge amber';
+    startUpdateProgress();
     try {
       await api('/api/v1/update', { method: 'POST' });
+      stopUpdateProgress();
+      renderUpdateProgress({ active: true, phase: 'restarting' });
       toast('ok', `面板已更新到 ${ver}`, '面板重启中，页面将在几秒后自动恢复…');
       // 轮询等新面板起来，然后整页刷新（拿到新版本号与新前端）
       const poll = setInterval(() => {
@@ -2711,6 +2927,8 @@ $('#updateBtn').onclick = async () => {
       }, 2000);
       setTimeout(() => { clearInterval(poll); location.reload(); }, 60000);
     } catch (e) {
+      stopUpdateProgress();
+      renderUpdateProgress({ active: false });
       toast('err', '更新失败', e.message);
       btn.disabled = false;
       loadUpdateStatus();
@@ -2727,7 +2945,7 @@ $('#updateBtn').onclick = async () => {
 const PAGE_META = {
   dashboard: '概览', subs: '订阅', nodes: '节点',
   config: '配置', service: '服务', tproxy: '透明代理',
-  lanproxy: '局域网代理', conns: '连接', settings: '设置'
+  lanproxy: '局域网代理', diag: '网络诊断', conns: '连接', settings: '设置'
 };
 
 function go(page) {
@@ -2741,6 +2959,7 @@ function go(page) {
   if (location.hash !== `#${page}`) history.replaceState(null, '', `#${page}`);
   // 进入局域网代理页时重新拉一次，避免显示别的页面停留期间改过的旧值
   if (page === 'lanproxy') loadLanProxy();
+  if (page === 'diag') renderDiag();
   // 日志在别的页面不轮询，切回来先补一次，不然会显示几分钟前的尾巴
   if (page === 'dashboard' || page === 'service') loadLogs();
 }
@@ -2763,9 +2982,11 @@ const COMMANDS = [
   { g: '页面', t: '服务控制', p: 'service', i: 'i-activity' },
   { g: '页面', t: '代理模式', p: 'tproxy', i: 'i-shield' },
   { g: '页面', t: '局域网代理', p: 'lanproxy', i: 'i-lan' },
+  { g: '页面', t: '网络诊断', p: 'diag', i: 'i-globe' },
   { g: '页面', t: '实时连接', p: 'conns', i: 'i-list' },
   { g: '操作', t: '重启内核', a: () => serviceAction('restart'), i: 'i-refresh' },
   { g: '操作', t: '全部节点连通测试', a: () => { go('nodes'); testAll(); }, i: 'i-zap' },
+  { g: '操作', t: '网站连通性诊断', a: () => { go('diag'); testDiag(); }, i: 'i-globe' },
   { g: '操作', t: '校验当前配置', a: () => { go('config'); validateConfig(); }, i: 'i-check' },
   { g: '操作', t: '新增订阅', a: () => { go('subs'); openAddSub(); }, i: 'i-plus' }
 ];
@@ -2832,6 +3053,7 @@ function renderAll() {
   renderConfig();
   renderLogs();
   renderConns();
+  renderDiag();
   drawChart();
 }
 

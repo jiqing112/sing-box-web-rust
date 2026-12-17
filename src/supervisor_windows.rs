@@ -1,10 +1,106 @@
 // Windows 平台的进程组、进程树终止与孤儿清扫实现。
 
 use std::path::Path;
+use std::sync::OnceLock;
 use tokio::process::Command;
 
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static JOB: OnceLock<usize> = OnceLock::new();
+
+/// 进程级 Job Object（KILL_ON_JOB_CLOSE）：句柄随面板进程存活，
+/// 面板正常退出/崩溃/被强杀时由内核关闭 Job，内核子进程随之终止。
+fn job_handle() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let h = *JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h as usize == 0 {
+            return 0;
+        }
+        // 不同 windows-sys 版本该结构体未必实现 Default，直接零初始化
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+        {
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            return 0;
+        }
+        h as usize
+    });
+    if h == 0 {
+        None
+    } else {
+        Some(h as windows_sys::Win32::Foundation::HANDLE)
+    }
+}
+
+/// 把刚启动的内核子进程纳入 Job Object，并尽力取消 Windows 的 EcoQoS 节流。
+/// 思路吸取自 Clash-Lite：内核生命周期跟随宿主，异常退出不留孤儿占端口。
+pub fn attach_child(child: &tokio::process::Child) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    let Some(job) = job_handle() else {
+        eprintln!("[panel] 创建内核生命周期 Job Object 失败，退化为启动时孤儿清扫");
+        return;
+    };
+    let Some(raw) = child.raw_handle() else { return };
+    let ok = unsafe { AssignProcessToJobObject(job, raw as usize as _) };
+    if ok == 0 {
+        eprintln!(
+            "[panel] 内核进程加入 Job Object 失败（{}），仍可正常运行",
+            std::io::Error::last_os_error()
+        );
+    }
+    prefer_throughput(child);
+}
+
+/// 尽力而为：清除内核子进程的 EcoQoS 执行速度节流（HighQoS）。
+/// 系统已显式设置调度策略时尊重系统；任何失败都不影响内核启动。
+fn prefer_throughput(child: &tokio::process::Child) {
+    use windows_sys::Win32::System::Threading::{
+        GetProcessInformation, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    let Some(raw) = child.raw_handle() else { return };
+    let h = raw as usize as windows_sys::Win32::Foundation::HANDLE;
+    unsafe {
+        let mut policy = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        let sz = std::mem::size_of_val(&policy) as u32;
+        if GetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &mut policy as *mut _ as *mut std::ffi::c_void,
+            sz,
+        ) == 0
+        {
+            return;
+        }
+        if policy.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0 {
+            return;
+        }
+        policy.ControlMask |= PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        policy.StateMask &= !PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let _ = SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &policy as *const _ as *const std::ffi::c_void,
+            sz,
+        );
+    }
+}
 
 /// 子进程自成进程组且隐藏控制台窗口，避免每次启动核心都闪黑框。
 pub fn setup_process_group(cmd: &mut Command) {

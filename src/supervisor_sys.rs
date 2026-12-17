@@ -8,4 +8,4 @@ mod imp;
 #[path = "supervisor_windows.rs"]
 mod imp;
 
-pub use imp::{kill_process_tree, process_alive, setup_process_group, sweep_orphans};
+pub use imp::{attach_child, kill_process_tree, process_alive, setup_process_group, sweep_orphans};

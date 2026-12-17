@@ -1,6 +1,7 @@
 // HTTP API 层：路由、认证、全部 REST 处理器与两个 WebSocket 桥。
 // 接口路径与响应字段和 Go 版完全一致，前端零改动。
 
+mod diag;
 mod settings;
 
 use std::collections::{HashMap, HashSet};
@@ -181,6 +182,7 @@ impl Server {
             .route("/api/v1/settings/listen", put(Self::h_listen_set))
             .route("/api/v1/status", get(Self::h_status))
             .route("/api/v1/exitip", get(Self::h_exit_ip))
+            .route("/api/v1/diagnostics/sites", post(Self::h_diag_sites))
             .route("/api/v1/logs", get(Self::h_logs))
             .route("/api/v1/service/{action}", post(Self::h_service))
             .route("/api/v1/engine", get(Self::h_engine_get).put(Self::h_engine_set))
@@ -220,6 +222,8 @@ impl Server {
             .route("/api/v1/tun", get(Self::h_tun_get).put(Self::h_tun_set))
             .route("/api/v1/sysproxy", get(Self::h_sysproxy_get).put(Self::h_sysproxy_set))
             .route("/api/v1/update", get(Self::h_update_get).post(Self::h_update_set))
+            .route("/api/v1/update/progress", get(Self::h_update_progress))
+            .route("/api/v1/update/cancel", post(Self::h_update_cancel))
             .route(
                 "/api/v1/autostart",
                 get(Self::h_autostart_get).put(Self::h_autostart_set),

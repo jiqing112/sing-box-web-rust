@@ -74,6 +74,30 @@ x86_64 / arm64 / mipsel(软浮点) 三架构可用。
   网页点「启动核心」遇到空配置同样引导完成，首次部署零手工。
 - **前端**：与 Go 版同一套 `web/dist`（无框架原生 JS），ETag 协商缓存 + SPA fallback，零改动复用。
 
+## 从 Clash-Lite 吸收的改进
+
+对照 [Clash-Lite](https://github.com/ershisiqiaomingyue/Clash-Lite)（轻量桌面客户端，Rust + GPUI）
+逐项比较后，把适合 Web 控制面的几处优势移植进本项目：
+
+- **网络诊断页**（侧栏「网络诊断」）：经本机 mixed 入站对 Apple / Microsoft / Google / GitHub /
+  YouTube / Wikipedia 发送 HTTPS HEAD 请求，显示 HTTP 状态码与总耗时；延迟按
+  <100ms 绿 / 100–299ms 蓝 / 300–500ms 黄 / 其余红分级，支持单项或「测试全部」。
+  接口 `POST /api/v1/diagnostics/sites`（可选 `{"site":"GitHub"}`）。
+- **Windows 系统代理安全还原与崩溃恢复**：备份文件同时记录「开启前原值」与「本面板写入值」
+  （`sysproxy-state.json`，原子写入）；关闭时仅当注册表仍与本面板写入值一致才还原，
+  已被其它程序修改则保留外部设置并清理过期备份；重复开启幂等、混合端口变更自动跟随；
+  面板强杀/断电遗留的备份会在下次启动（孤儿内核清扫之后、自动拉起核心之前）自动检查并还原，
+  还原前确认原端口没有其它服务在监听。
+- **Windows 内核生命周期 Job Object**：核心子进程纳入 `KILL_ON_JOB_CLOSE` 的 Job Object，
+  面板无论正常退出还是崩溃/被强杀，内核随之终止，不再依赖下次启动的孤儿清扫兜底；
+  同时尽力清除内核进程的 EcoQoS 执行速度节流（HighQoS，失败不影响启动）。
+- **更新下载进度与取消**：`GET /api/v1/update/progress` 返回阶段/已下载/总大小，
+  `POST /api/v1/update/cancel` 取消当前下载并清理残缺包；设置页「关于」卡片显示进度条、
+  百分比与取消按钮（Windows 轮询 curl 下载文件大小，Linux 统计流式分片）。
+- **连接页增强**：搜索框支持出站链路与进程名；「上行 / 下行 / 时长」表头可点击循环排序
+  （降序 → 升序 → 原始顺序）。
+- **日志级别筛选**：服务页运行日志支持 全部 / INFO / WARN / ERROR 一键过滤。
+
 ## 与 Go 版的实现差异（不影响功能）
 
 | 项 | Go | Rust |

@@ -14,6 +14,9 @@ pub fn setup_process_group(cmd: &mut Command) {
     }
 }
 
+/// Unix 用进程组管理生命周期，无需 Job Object。
+pub fn attach_child(_child: &tokio::process::Child) {}
+
 /// 向整个进程组发信号；force=false 发 SIGTERM，true 发 SIGKILL。
 pub fn kill_process_tree(pid: i32, force: bool) -> std::io::Result<()> {
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };

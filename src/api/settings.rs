@@ -785,6 +785,27 @@ impl Server {
         }
     }
 
+    pub(crate) async fn h_update_progress(
+        State(app): State<Arc<Server>>,
+        headers: HeaderMap,
+    ) -> Response {
+        if let Some(resp) = app.authed(&headers) {
+            return resp;
+        }
+        json_ok(serde_json::to_value(crate::update::progress()).unwrap_or_else(|_| json!({})))
+    }
+
+    pub(crate) async fn h_update_cancel(
+        State(app): State<Arc<Server>>,
+        headers: HeaderMap,
+    ) -> Response {
+        if let Some(resp) = app.authed(&headers) {
+            return resp;
+        }
+        crate::update::request_cancel();
+        json_ok(json!({"ok": true}))
+    }
+
     pub(crate) async fn h_update_set(
         State(app): State<Arc<Server>>,
         headers: HeaderMap,

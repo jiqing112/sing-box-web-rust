@@ -528,6 +528,11 @@ async fn run() -> i32 {
         eprintln!("清理残留内核失败: {e}");
     }
 
+    // 上次异常退出（强杀/断电）若留下系统代理备份，此时孤儿内核已清扫、
+    // 端口已释放：检查当前注册表仍指向本面板才还原原值，避免断网。
+    #[cfg(windows)]
+    crate::sysproxy::recover_startup(&data_dir);
+
     // 非 root/管理员运行时的能力提醒：透明代理 / TUN / 53 接管都依赖特权
     if !dns53::have_root() {
         eprintln!(

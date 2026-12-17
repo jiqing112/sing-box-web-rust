@@ -59,6 +59,49 @@ pub struct UpdateStatus {
     pub has_update: bool,
     pub supported: bool,
     pub asset: String,
+    /// 发行包字节数（拿不到时为 0，仅用于进度百分比）
+    pub size: u64,
+}
+
+/// 更新任务实时进度：前端轮询 /api/v1/update/progress 显示百分比与已下载大小，
+/// 并可调用 /api/v1/update/cancel 取消（吸取 Clash-Lite 更新器的进度/取消体验）。
+#[derive(serde::Serialize, Clone, Debug, Default)]
+pub struct UpdateProgress {
+    pub active: bool,
+    pub phase: String,
+    pub tag: String,
+    pub received: u64,
+    pub total: u64,
+    pub error: String,
+}
+
+static PROGRESS: std::sync::Mutex<UpdateProgress> = std::sync::Mutex::new(UpdateProgress {
+    active: false,
+    phase: String::new(),
+    tag: String::new(),
+    received: 0,
+    total: 0,
+    error: String::new(),
+});
+
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_progress(f: impl FnOnce(&mut UpdateProgress)) {
+    if let Ok(mut g) = PROGRESS.lock() {
+        f(&mut g);
+    }
+}
+
+pub fn progress() -> UpdateProgress {
+    PROGRESS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn request_cancel() {
+    CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn cancelled() -> bool {
+    CANCEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn current_version() -> &'static str {
@@ -141,6 +184,7 @@ pub async fn check_latest(http: &reqwest::Client) -> Result<UpdateStatus, String
                 has_update: true,
                 supported,
                 asset,
+                size: 0,
             });
         }
     }
@@ -169,7 +213,15 @@ pub async fn check_latest(http: &reqwest::Client) -> Result<UpdateStatus, String
                     .unwrap_or_default();
                 if !tag.is_empty() {
                     if let Some(asset) = pick_asset(&names, artifact) {
-                        return Ok(make_status(tag, asset));
+                        let size = v["assets"]
+                            .as_array()
+                            .and_then(|a| {
+                                a.iter()
+                                    .find(|x| x["name"].as_str() == Some(asset.as_str()))
+                                    .and_then(|x| x["size"].as_u64())
+                            })
+                            .unwrap_or(0);
+                        return Ok(make_status(tag, asset, size));
                     }
                 }
             }
@@ -207,6 +259,7 @@ pub async fn check_latest(http: &reqwest::Client) -> Result<UpdateStatus, String
         candidates.swap(0, 1);
     }
     let mut chosen = candidates[0].clone();
+    let mut chosen_size = 0u64;
     for name in &candidates {
         let probe = http
             .head(download_url(&tag, name))
@@ -217,11 +270,12 @@ pub async fn check_latest(http: &reqwest::Client) -> Result<UpdateStatus, String
         if let Ok(r) = probe {
             if r.status().is_success() {
                 chosen = name.clone();
+                chosen_size = r.content_length().unwrap_or(0);
                 break;
             }
         }
     }
-    Ok(make_status(tag, chosen))
+    Ok(make_status(tag, chosen, chosen_size))
 }
 
 /// 检查更新：直连优先，失败走本机 mixed 入站回落（面板自己就是代理工具，
@@ -241,7 +295,8 @@ pub(crate) async fn check_with_fallback(
     }
 }
 
-fn make_status(tag: String, asset: String) -> UpdateStatus {    let current = current_version().to_string();
+fn make_status(tag: String, asset: String, size: u64) -> UpdateStatus {
+    let current = current_version().to_string();
     let has_update = ver_newer(&tag, &current);
     UpdateStatus {
         current,
@@ -249,6 +304,7 @@ fn make_status(tag: String, asset: String) -> UpdateStatus {    let current = cu
         has_update,
         supported: true,
         asset,
+        size,
     }
 }
 
@@ -295,6 +351,38 @@ pub async fn perform_update(
     data_dir: &Path,
     mixed_port: u16,
 ) -> Result<String, String> {
+    CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    set_progress(|p| {
+        *p = UpdateProgress {
+            active: true,
+            phase: "checking".into(),
+            tag: String::new(),
+            received: 0,
+            total: 0,
+            error: String::new(),
+        }
+    });
+    let res = perform_update_inner(http, sup, data_dir, mixed_port).await;
+    match &res {
+        Ok(tag) => set_progress(|p| {
+            p.phase = "restarting".into();
+            p.tag = tag.clone();
+        }),
+        Err(e) => set_progress(|p| {
+            p.active = false;
+            p.phase = "failed".into();
+            p.error = e.clone();
+        }),
+    }
+    res
+}
+
+async fn perform_update_inner(
+    http: &reqwest::Client,
+    sup: &std::sync::Arc<crate::supervisor::Supervisor>,
+    data_dir: &Path,
+    mixed_port: u16,
+) -> Result<String, String> {
     // 直连 GitHub 失败时自动走本机 mixed 入站重试（面板自己就是代理工具，
     // 核心节点可达 GitHub 时更新即可用）
     let proxied = proxied_client(http, mixed_port);
@@ -314,9 +402,22 @@ pub async fn perform_update(
     let tag = status.latest.clone();
     let asset = status.asset.clone();
     let url = download_url(&tag, &asset);
+    set_progress(|p| {
+        p.phase = "downloading".into();
+        p.tag = tag.clone();
+        p.total = status.size;
+        p.received = 0;
+    });
 
     // —— 下载 + 流式校验 + 顺路抽取面板二进制（路由器上只落盘 ~9MB，不缓存整包）——
-    let staged = stage_from_release(http, &tag, &url, &asset, data_dir, mixed_port).await?;
+    let staged = stage_from_release(http, &tag, &url, &asset, data_dir, mixed_port, status.size).await?;
+    if cancelled() {
+        let _ = std::fs::remove_file(&staged);
+        return Err("已取消下载".into());
+    }
+    set_progress(|p| {
+        p.phase = "verifying".into();
+    });
 
     // —— 停核心（释放 cache.db / TUN / 端口）——
     if sup.running() {
@@ -352,6 +453,7 @@ async fn stage_from_release(
     asset: &str,
     data_dir: &Path,
     mixed_port: u16,
+    size: u64,
 ) -> Result<PathBuf, String> {
     // .sha256 先取（小文件），拿期望哈希（直连失败走 mixed 重试）。
     // 两个平台都校验：Windows 校验整包 zip；Linux 流式抽取会把压缩流
@@ -364,7 +466,7 @@ async fn stage_from_release(
     #[cfg(windows)]
     {
         // Windows：curl.exe 双通道下载整包 zip，PowerShell 选择性解出 panel
-        return stage_platform_windows(tag, url, asset, data_dir, mixed_port, &expect).await;
+        return stage_platform_windows(tag, url, asset, data_dir, mixed_port, &expect, size).await;
     }
     #[cfg(unix)]
     {
@@ -393,7 +495,8 @@ async fn stage_from_release(
                 resp.status()
             ));
         }
-        stage_platform_unix(resp, data_dir, &expect).await
+        let total = if size > 0 { size } else { resp.content_length().unwrap_or(0) };
+        stage_platform_unix(resp, data_dir, &expect, total).await
     }
 }
 
@@ -428,9 +531,11 @@ async fn stage_platform_windows(
     _data_dir: &Path,
     mixed_port: u16,
     expect_sha: &Option<String>,
+    total_size: u64,
 ) -> Result<PathBuf, String> {
     use sha2::Digest;
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe_dir = std::env::current_exe()
@@ -486,13 +591,59 @@ async fn stage_platform_windows(
         }
         cmd.arg("-o").arg(&zip_path)
             .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
-        let st = tokio::task::spawn_blocking(move || cmd.status())
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+        let watch_path = zip_path.clone();
+        let total = total_size;
+        let st = tokio::task::spawn_blocking(move || -> Result<std::process::ExitStatus, String> {
+            let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败: {e}"))?;
+            loop {
+                if cancelled() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("已取消下载".into());
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {
+                        let got = std::fs::metadata(&watch_path).map(|m| m.len()).unwrap_or(0);
+                        set_progress(|p| {
+                            p.phase = "downloading".into();
+                            p.received = got;
+                            if total > 0 {
+                                p.total = total;
+                            }
+                        });
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let st = match st {
+            Ok(st) => st,
+            Err(e) if e == "已取消下载" => {
+                let _ = std::fs::remove_file(&zip_path);
+                return Err(e);
+            }
+            Err(e) => {
+                last_err = format!("attempt {} {e}", i + 1);
+                continue;
+            }
+        };
         eocd_ok = zip_has_eocd(&zip_path);
         if eocd_ok {
+            set_progress(|p| {
+                p.received = std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(p.received);
+            });
             break;
         }
         last_err = format!("attempt {} curl 退出码 {:?}", i + 1, st.code());
@@ -652,6 +803,7 @@ async fn stage_platform_unix(
     resp: reqwest::Response,
     _data_dir: &Path,
     expect_sha: &Option<String>,
+    total_size: u64,
 ) -> Result<PathBuf, String> {
     use flate2::read::GzDecoder;
     use sha2::Digest;
@@ -664,9 +816,22 @@ async fn stage_platform_unix(
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(32);
     tokio::spawn(async move {
         let mut resp = resp;
+        let mut got: u64 = 0;
         loop {
+            if cancelled() {
+                let _ = tx.send(Err("已取消下载".into()));
+                break;
+            }
             match resp.chunk().await {
                 Ok(Some(c)) => {
+                    got += c.len() as u64;
+                    set_progress(|p| {
+                        p.phase = "downloading".into();
+                        p.received = got;
+                        if total_size > 0 {
+                            p.total = total_size;
+                        }
+                    });
                     if tx.send(Ok(c.to_vec())).is_err() {
                         break; // 消费端已退出
                     }
@@ -718,11 +883,12 @@ async fn stage_platform_unix(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let staged = exe_dir.join("panel.update.tmp");
+    let staged_keep = staged.clone();
 
     // 抽取是同步阻塞 IO，放阻塞线程，不占 tokio worker
     // 期望哈希克隆成 owned 再进 'static 闭包（借用引用无法逃逸进 spawn_blocking）
     let expect_sha = expect_sha.clone();
-    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
         let mut hasher = sha2::Sha256::new();
         // 哈希的是压缩字节：Tee 包住 ChanReader 再喂 gzip（与 .sha256 对整包
         // tar.gz 计算一致）。读到 EOF 才有完整包哈希，顺带 gzip CRC 校验兜底截断。
@@ -779,7 +945,12 @@ async fn stage_platform_unix(
         Ok(staged)
     })
     .await
-    .map_err(|e| format!("更新抽取任务失败: {e}"))?
+    .map_err(|e| format!("更新抽取任务失败: {e}"))?;
+    if cancelled() || matches!(&result, Err(e) if e.contains("已取消下载")) {
+        let _ = std::fs::remove_file(&staged_keep);
+        return Err("已取消下载".into());
+    }
+    result
 }
 
 #[cfg(unix)]

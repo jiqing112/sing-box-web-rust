@@ -198,6 +198,8 @@ impl Supervisor {
             }
         };
         let pid = child.id().unwrap_or(0);
+        // Windows：纳入 Job Object（面板异常退出内核随之终止）+ 尽力取消 EcoQoS 节流
+        crate::supervisor_sys::attach_child(&child);
         if let Some(out) = child.stdout.take() {
             let ring = self.logs.clone();
             tokio::spawn(async move { pump(out, ring).await });
